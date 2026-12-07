@@ -296,31 +296,40 @@ def timeline() -> None:
 
 
 def order() -> None:
-    """Schematic of Section 5: gain per byte from residents and from bits as memory grows, and the order it implies."""
+    """Section 5 on the first model: the test of Postulate 1, and the measured gain per gigabyte of each use of memory."""
     import numpy as np
-    fig, ax = plt.subplots(figsize=(5.4, 2.5))
-    m = np.linspace(0.02, 1, 300)
-    knee = 0.2
-    residents, bits = 1.05 * np.exp(-2.6 * (m - knee)), np.where(m < knee, 2.2, 0.36)
-    cross = m[np.argmin(np.abs(residents - 0.36) + (m < knee) * 9)]
-    ax.axvspan(0, knee, color=RED, alpha=0.08, lw=0)
-    ax.axvspan(knee, cross, color=BLUE, alpha=0.08, lw=0)
-    ax.axvspan(cross, 1, color=RED, alpha=0.08, lw=0)
-    ax.plot(m[m >= knee], residents[m >= knee], color=BLUE, lw=1.6, label="next byte as a resident")
-    ax.plot(m[m >= knee], bits[m >= knee], color=RED, lw=1.6, label="next byte as precision on the most used experts")
-    ax.plot([0.02, knee], [1.22, 1.22], color=RED, lw=1.6)
-    ax.annotate("", (knee, 1.22), (knee, 0.36), arrowprops={"arrowstyle": "-", "lw": 0.6, "ls": (0, (2, 2)), "color": RED})
-    for x, text in ((knee / 2, "bits, up to\na usable code"), ((knee + cross) / 2, "residents"), ((cross + 1) / 2, "bits for the\nmost used experts")):
-        ax.text(x, 1.1, text, ha="center", va="top", fontsize=7, linespacing=1.0)
-    ax.annotate("reach: every expert reachable, at no cost in memory", ((knee + 1) / 2, 1.39), ha="center", fontsize=7, color=GREEN)
-    ax.plot([knee, 1], [1.36, 1.36], color=GREEN, lw=1.2)
-    ax.set_xlim(0, 1)
-    ax.set_ylim(0, 1.5)
-    ax.set_xticks([])
-    ax.set_yticks([])
-    ax.set_xlabel("Memory for experts")
-    ax.set_ylabel("Gain per byte (schematic)")
-    ax.legend(loc="center right", fontsize=6.5, bbox_to_anchor=(1.0, 0.5))
+    from postulate import HINDSIGHT_KL, STATIC_KL, fit, shares
+    u, u_own = shares()
+    ks = sorted(STATIC_KL)
+    a, b, _ = fit([u[k] for k in ks], [np.log(STATIC_KL[k]) for k in ks])
+    fig, (left, right) = plt.subplots(1, 2, figsize=(6.6, 2.5), gridspec_kw={"wspace": 0.36})
+    x = np.linspace(0, 0.72, 50)
+    left.plot(x, np.exp(a + b * x), color=GREY, lw=1.0, label=f"$\\ln E = {a:.2f} + {b:.2f}\\,u$")
+    left.plot([u[k] for k in ks], [STATIC_KL[k] for k in ks], "o", color=BLUE, ms=4, label="static set of $K$ (fitted)")
+    left.plot([u_own], [HINDSIGHT_KL], "s", mfc="white", color=RED, ms=5, label="best 144 per text (not fitted)")
+    for k in ks:
+        left.annotate(str(k), (u[k], STATIC_KL[k]), textcoords="offset points", xytext=(4, -8), fontsize=6.5)
+    left.set_yscale("log")
+    left.set_yticks([0.25, 0.5, 1.0, 1.5], ["0.25", "0.5", "1.0", "1.5"])
+    left.minorticks_off()
+    left.set_xlabel("Unserved share of demand $u$")
+    left.set_ylabel("KL to the full model (nats)")
+    left.legend(loc="upper left", fontsize=6.5)
+    # gigabytes of expert memory and KL, routed residency at 2 bits (Table "frontier"); 32 hot experts at 4 bits (Table "bits")
+    routed = [(18, 0.582), (35, 0.390), (53, 0.320), (74, 0.279), (92, 0.254), (141, 0.235)]
+    for (g0, k0), (g1, k1) in zip(routed, routed[1:]):
+        right.plot([g0, g1], [1000 * (k0 - k1) / (g1 - g0)] * 2, color=BLUE, lw=2.2, solid_capstyle="butt")
+    right.plot([], [], color=BLUE, lw=2.2, label="next gigabyte as residents")
+    right.plot([141, 154], [1000 * 0.067 / 13] * 2, color=RED, lw=2.2, solid_capstyle="butt", label="as a 4-bit hot set of 32")
+    right.axvspan(53, 74, color=GREY, alpha=0.15, lw=0)
+    right.text(63.5, 14, "allocations\nchange rank", ha="center", va="top", fontsize=6.5, linespacing=1.0)
+    right.set_yscale("log")
+    right.set_yticks([0.5, 1, 2, 5, 10], ["0.5", "1", "2", "5", "10"])
+    right.minorticks_off()
+    right.set_ylim(0.12, 16)
+    right.set_xlabel("Expert memory (GB)")
+    right.set_ylabel("Gain (thousandths of a nat per GB)")
+    right.legend(loc="lower left", fontsize=6.5)
     save(fig, "fig-order")
 
 

@@ -1,0 +1,1073 @@
+\section{Introduction}
+
+This work began with a practical aim, which was to run a large open language model on a
+machine we own, with no data center behind it, although the model does not fit in that
+machine's memory. Such models are now
+mixtures of experts with hundreds of billions of parameters, and the distance between what they
+need and what a consumer device has is large. The experts of DeepSeek-V4.1-Flash-1017 (DS-4.1-1017 below)
+alone occupy 289\,GB, where a high-end laptop has 128\,GB of memory. Closing that distance for one
+model led us to the question this paper answers in general, which is how a fixed amount of
+memory should be divided among the experts of a model that does not fit in it.
+
+The target device throughout is a laptop that a person can buy, an Apple MacBook Pro with an M4
+Max processor (16-core CPU, 40-core GPU), 128\,GB of unified memory and a 2\,TB internal SSD,
+and every speed and generation result of our system was measured on it. Our implementation,
+KEEP, is not tied to that machine. Its codes were fitted, and its policy was evaluated inside the
+real forward pass of both models, on rented Nvidia GPUs (H100, A100 and RTX PRO 6000). The serving
+path is written for the MLX framework with its GPU kernels in Metal, and we ran it on Apple
+silicon only.
+
+Sparse mixture-of-experts (MoE) layers \citep{shazeer2017outrageously,fedus2021switch} are now
+the standard way to scale language models. Each layer holds many feed-forward experts and a
+router that sends every token to a few of them, so that the parameter count grows without a
+matching growth in computation per token. Designs have moved toward more and smaller experts
+\citep{dai2024deepseekmoe}, and current open models route among hundreds of them, with 256
+experts per layer and eight active in GLM-5.3 \citep{zai2026glm53}, 288 and eight in
+GLM-5.3-Flash \citep{zai2026glm53flash}, 384 and six in DeepSeek-V4.1-Flash-1017
+\citep{deepseek2026v41flash}, and 896 and sixteen in Kimi K3.1 Pro \citep{moonshot2026kimik31}.
+In each of these a token uses between 1.6 and 3.1\% of the expert weights of a layer.
+
+That sparsity is what makes the aim plausible, because the weights a token does not touch need
+not be in memory. They can stay on storage, be deleted,
+or be stored less precisely, and three families of techniques follow from the three options.
+\emph{Offloading} leaves experts on storage and loads them on demand
+\citep{xue2024moeinfinity,fang2025fate,zhong2024adapmoe}, which is exact, and slow whenever a
+token must wait for a read. \emph{Pruning} removes experts permanently \citep{lasby2025reap},
+which is fast, and loses the removed experts on every input, including the inputs that needed
+them. \emph{Quantization} keeps every expert at lower precision \citep{tseng2024quipsharp}, which
+spreads its loss over all inputs and still requires the full set of experts to fit.
+
+These families have separate literatures, separate baselines and separate implementations, and a
+survey of the area files pruning and quantization under model-level optimization and offloading
+under system-level optimization \citep{liu2024survey}. Hybrids exist. A missed expert can be
+served by a low-precision copy \citep{tang2024hobbit,chu2025dynaexq}, the router can be biased
+toward experts in memory \citep{skliar2024cache,zhu2025smoe}, and precision can follow routing
+statistics \citep{wei2026matmoe,choi2025slicemoe}. Pairs of options have also been compared at
+equal memory, a dynamic expert set against a pruned one \citep{kong2023swapmoe,luo2026lightmoe},
+a pruned model against a quantized one \citep{jha2026half}, and ways of handling a missed expert
+against each other \citep{hoang2026specmd,son2026misses}. What has been missing is a common
+account in which one can ask, for a given amount of memory, whether it is better to hold more
+experts or better ones, and whether dropping an expert, coarsening it, or leaving it on storage
+is the cheapest way to make room. This paper gives such an account, in four parts.
+
+\paragraph{A formulation (Section~\ref{sec:space}).} We define a memory-constrained MoE
+deployment by its \emph{reach}, its \emph{residency}, its \emph{precision} and its \emph{miss
+rule} (Definitions~\ref{def:deployment} and~\ref{def:miss}). The error of any deployment is
+exactly the sum of a routing term and a coding term (Lemma~\ref{prop:error}). Static
+pruning computes the same function as a cache that holds the kept experts and never admits
+another (Proposition~\ref{prop:frozen}), and widening the reach of a deployment costs no memory
+(Remark~\ref{cor:reach}).
+
+\paragraph{A policy (Section~\ref{sec:method}).} \emph{Routed residency}
+(Definition~\ref{def:policy}) uses the router as the cache controller. It builds on two rules
+from earlier systems, re-routing a miss to experts in memory and admitting the missed expert in
+the background \citep{kong2023swapmoe,luo2026lightmoe,son2026misses}. We show that static pruning, exact offloading and uniform quantization are
+limiting settings of this one policy (Proposition~\ref{prop:limits}), and we give a
+construction in which installing an expert changes one mask entry and one table entry, with a
+proof that no token ever runs a partly written expert (Proposition~\ref{prop:switch}).
+
+\paragraph{An order of spending (Section~\ref{sec:principle}).} We postulate that error is
+additive over experts, test the postulate on measurements of the first model, where it fits six
+memory budgets and predicts a seventh result (Table~\ref{tab:postulate}), and prove from it
+that memory has an order in which it should be spent (Theorem~\ref{thm:order}). Below a \emph{knee}, a precision at which holding an expert is worth less per byte than
+refining it, fewer experts at a finer precision beat more experts at a coarser one. Past the knee, memory goes to more experts until a threshold
+resident count is reached, and only then to extra bits on the most valuable experts, with a
+single change of rank between the two uses (Corollary~\ref{cor:crossover}). The value of reach
+is a \emph{locality gap} that can be measured on calibration text
+(Proposition~\ref{prop:locality}). We also conjecture a \emph{residency floor}
+(Conjecture~\ref{conj:floor}), a resident count below which re-routing breaks generated text
+although the divergence from the full model varies smoothly.
+
+\paragraph{Evidence (Section~\ref{sec:case}).} We test the four predictions that follow on
+DeepSeek-V4.1-Flash-1017, whose experts do not fit in 128\,GB at 2 bits a weight, and repeat
+the tests of reach and of the crossover on GLM-5.3-Flash.
+
+The contribution of the paper is this account, in which pruning, quantization and offloading
+become comparable at equal memory, together with the order of spending that follows from it, the
+construction that applies the policy without stalling a decoder, and their measurement at 2 bits
+on a model of this size.
+
+\section{Background}
+\label{sec:background}
+
+An MoE layer has a pool $\pool$ of $N$ experts $f_e$ and a router that assigns every expert a
+positive score $s_e(x)$ on the layer input $x$. For a set $\mathcal{S}\subseteq\pool$ let
+$\topk(s,\mathcal{S})$ be the $k$ highest-scoring experts of $\mathcal{S}$, with ties broken by
+index, and for a set $T$ of selected experts let $g^T_e=c\,s_e/\sum_{e'\in T}s_{e'}$ be the gate
+weights normalized over $T$, where $c>0$ is a constant of the model, its routing scale, so that
+the gates of a token sum to $c$. The layer computes
+\begin{equation}
+  y = h(x) + \sum_{e\in D} g^{D}_e\,f_e(x), \qquad D=\topk(s,\pool),
+  \label{eq:moe}
+\end{equation}
+where $h$ collects whatever is always active, such as shared experts
+\citep{dai2024deepseekmoe}.\footnote{We assume that $s_e(x)$ is computed for each expert on its
+own, as it is by a sigmoid or a softplus router. A router that scores by a softmax over the pool
+satisfies every statement below as well, because a factor common to all experts cancels from
+both the selection and the normalized gates. A bias of the model's own, added to the scores when
+the top $k$ are chosen and absent from the gates, changes nothing in the arguments.}
+Figure~\ref{fig:archs} shows $N$ and $k$ for four current models.
+
+\begin{figure}[ht]
+  \centering
+  \includegraphics[width=0.8\linewidth]{fig-sparsity.pdf}
+  \caption{How little of a layer one token uses. Routed experts per layer and experts active per
+  token in four current models: GLM-5.3
+  \citep{zai2026glm53}, GLM-5.3-Flash \citep{zai2026glm53flash}, DeepSeek-V4.1-Flash-1017
+  \citep{deepseek2026v41flash} and Kimi K3.1 Pro \citep{moonshot2026kimik31}. Values are from each
+  model's published configuration.}
+  \label{fig:archs}
+\end{figure}
+
+Experts dominate the parameter count, so they decide whether a model fits. On a machine whose
+memory is smaller than the experts, pruning gives up experts, quantization gives up precision,
+and offloading gives up time. To compare them we need a description in which all three losses
+are choices about the same resource.
+
+\section{A common formulation: reach, residency, precision}
+\label{sec:space}
+
+\subsection{Definitions}
+
+\begin{definition}[Deployment]
+\label{def:deployment}
+A \emph{deployment} of a layer consists of
+\begin{itemize}
+  \item a \emph{reach} $\reach\subseteq\pool$, the experts the router may select,
+  \item for every token $t$ a \emph{resident set} $\res_t\subseteq\reach$ of at most $K$
+  experts, the experts in memory,
+  \item for every resident $e$ a \emph{precision} $b_t(e)$, the bits per weight at which it is
+  held, with $\hat f_e$ the expert as it is run, and
+  \item a \emph{miss rule} (Definition~\ref{def:miss}).
+\end{itemize}
+\end{definition}
+
+Pruning shrinks reach. Offloading makes $\res_t$ smaller than $\reach$ and lets it change with
+$t$. Quantization lowers $b$, and mixed-precision schemes make it depend on $e$ and sometimes
+on $t$. We call the compressed form in which an expert is stored at a given precision its
+\emph{code}.
+
+\begin{definition}[Demand, miss, miss rule]
+\label{def:miss}
+The \emph{demand} of token $t$ is $D_t=\topk(s,\pool)$, the experts the full model runs. The
+\emph{demand within reach} is $D^{\reach}_t=\topk(s,\reach)$, which is $D_t$ when
+$\reach=\pool$. A \emph{miss} occurs when $D^{\reach}_t\not\subseteq\res_t$. The layer outputs
+$\hat y=h(x)+\sum_{e\in S_t}\hat g_e\hat f_e(x)$, where the \emph{served set} $S_t$ and its gates
+$\hat g$ are $D^{\reach}_t$ and $g^{D^{\reach}_t}$ when there is no miss and are decided by the
+\emph{miss rule} when there is one. Four rules are in use
+(Figure~\ref{fig:missrules}).
+\begin{description}
+  \item[Wait.] The token is held until the missing experts have been read, and
+  $S_t=D^{\reach}_t$.
+  \item[Substitute.] A second, coarser copy of every expert is kept in memory, the miss is
+  served from it, and $S_t=D^{\reach}_t$.
+  \item[Re-route.] The token is served by the best residents, $S_t=\topk(s,\res_t)$, with
+  gates $g^{S_t}$.
+  \item[Skip.] The missed choices are dropped, $S_t=D^{\reach}_t\cap\res_t$, and the gates of
+  the remaining choices are kept or renormalized.
+\end{description}
+\end{definition}
+
+The offloading literature has compared these rules as policies for a cache miss
+\citep{hoang2026specmd,son2026misses}. Each pays in a different resource. Waiting is exact and
+costs latency that depends on storage and on the miss rate. Substitution costs memory for the
+copies and carries their error. Re-routing costs neither latency nor memory and runs an expert
+the router ranked lower. Skipping loses the contribution of the missed choice.
+
+\begin{figure}[ht]
+  \centering
+  \includegraphics[width=\linewidth]{fig-missrules.pdf}
+  \caption{The four miss rules. The router demands experts $a$, $b$ and $c$, and $b$ is not in
+  memory. Each rule serves the token differently and pays in a different resource.}
+  \label{fig:missrules}
+\end{figure}
+
+With $L$ layers and $m(b)$ the size of an expert at $b$ bits per weight, the memory a deployment
+spends on experts is
+\begin{equation}
+  M = L\sum_{e\in\res_t} m\bigl(b_t(e)\bigr) \;+\; \text{(any coarse copies)}.
+  \label{eq:memory}
+\end{equation}
+Besides memory a deployment has three running costs. \emph{Storage traffic} is the bytes read
+per token to change the resident set. \emph{Latency} is the time a token waits, which is zero
+for every miss rule except waiting. \emph{Error} is the distance of $\hat y$ from $y$.
+
+\subsection{Two identities}
+
+\begin{lemma}[Error decomposition]
+\label{prop:error}
+For every deployment, every token and every layer input $x$,
+\begin{equation}
+  \hat y-y \;=\;
+  \underbrace{\sum_{e\in S_t}\hat g_e\bigl(\hat f_e(x)-f_e(x)\bigr)}_{\text{coding error}}
+  \;+\;
+  \underbrace{\sum_{e\in S_t}\hat g_e f_e(x)-\sum_{e\in D_t} g^{D_t}_e f_e(x)}_{\text{routing error}} .
+  \label{eq:error}
+\end{equation}
+The routing error is zero whenever $S_t=D_t$ with $\hat g=g^{D_t}$, and the coding error is zero
+whenever every served expert is held at full precision.
+\end{lemma}
+
+\begin{proof}
+Subtract Equation~\ref{eq:moe} from $\hat y=h(x)+\sum_{e\in S_t}\hat g_e\hat f_e(x)$, then add
+and subtract $\sum_{e\in S_t}\hat g_e f_e(x)$. The two special cases are read off the two
+terms.
+\end{proof}
+
+Pruning at full precision therefore has only routing error, on the tokens whose demand left the
+kept set. Uniform quantization of the whole pool has only coding error. A deployment that is
+both low-precision and partly resident has both, and the question of how to divide memory is
+the question of which term to shrink.
+
+\begin{proposition}[Static pruning is a frozen cache]
+\label{prop:frozen}
+Let $Q\subseteq\pool$ hold at least $k$ experts, and let pruning to $Q$ remove the other
+experts and their router rows and change nothing else. The pruned model computes the same
+function as the deployment with reach $\pool$, resident set $\res_t=Q$ for every $t$, the same
+precision, and the re-route rule.
+\end{proposition}
+
+\begin{proof}
+Fix a layer and an input $x$. The pruned layer selects $T=\topk(s,Q)$ and applies the gates
+$g^{T}$, by Equation~\ref{eq:moe} with pool $Q$. The second deployment has a miss whenever
+$D_t\not\subseteq Q$, and under the re-route rule it serves $S_t=\topk(s,\res_t)=\topk(s,Q)=T$
+with gates $g^{T}$. When there is no miss, $D_t\subseteq Q$ gives $D_t=T$ as well. The two
+layers therefore compute the same output for every input, and a composition of identical layers
+is the same function.
+\end{proof}
+
+Seen from the full model's router, a pruned model re-routes every token whose demand fell
+outside the kept set, and never admits. A fixed resident set is a known baseline among cache
+policies \citep{zhang2026reproducible,bacon2026fewer}, and LightMoE notes that a static resident
+set incurs misses when the task shifts \citep{luo2026lightmoe}. The proposition states the
+equivalence outright, so that a pruned checkpoint and an expert cache can be compared directly.
+
+\begin{remark}[Reach is free]
+\label{cor:reach}
+Enlarging the reach of a deployment from $Q$ to any $\reach\supseteq Q$, with the re-route
+rule, changes neither its memory nor, for as long as $\res_t=Q$, its output. Reach does not
+appear in Equation~\ref{eq:memory}, and the proof of Proposition~\ref{prop:frozen} uses only
+$\res_t=Q$.
+\end{remark}
+
+An expert that is reachable and absent costs storage and no memory. What reach buys is the
+right to admit, which Section~\ref{sec:principle} prices.
+
+\subsection{Existing techniques as points}
+
+Table~\ref{tab:corners} places the main techniques in this space, and
+Figure~\ref{fig:space} draws it. The columns of the table are independent. Nothing ties low
+precision to full residency, or a dynamic resident set to full precision, and those pairings are
+habits of the separate literatures. A deployment can be low-precision and offloaded and
+re-routed at once, and the space contains points that none of the families occupies.
+
+\begin{table}[ht]
+\centering
+\small
+\begin{tabular}{@{}lllll@{}}
+\toprule
+Technique & Reach & Residency & Precision & Miss rule \\
+\midrule
+Full model & all & all & full & none needed \\
+Static pruning \citep{lasby2025reap} & subset & $=$ reach & full & none needed \\
+Uniform quantization \citep{tseng2024quipsharp} & all & all & low & none needed \\
+Pruning with quantization \citep{chen2025collaborative} & subset & $=$ reach & per expert & none needed \\
+Exact offloading \citep{xue2024moeinfinity} & all & subset, dynamic & full & wait \\
+Low-precision fetch \citep{tang2024hobbit} & all & subset, dynamic & two levels & wait, shortened \\
+Low-precision fallback \citep{chu2025dynaexq} & all & subset $+$ coarse copies & two levels & substitute \\
+Cache-aware routing \citep{skliar2024cache} & all & subset, dynamic & full & re-route (biased) \\
+Dynamic expert sets \citep{kong2023swapmoe} & all & subset, dynamic & full & re-route \\
+Selective fetch \citep{son2026misses} & all & subset, dynamic & low & wait or re-route \\
+Nested precision \citep{wei2026matmoe,choi2025slicemoe} & all & all or subset & per expert & substitute \\
+\midrule
+Routed residency (Section~\ref{sec:method}) & all & subset, dynamic & low, nested & re-route \\
+\bottomrule
+\end{tabular}
+\caption{Memory-constrained MoE techniques described by reach, residency, precision and miss
+rule. Entries summarize each method's main configuration.}
+\label{tab:corners}
+\end{table}
+
+\begin{figure}[ht]
+  \centering
+  \includegraphics[width=0.8\linewidth]{fig-space.pdf}
+  \caption{The design space. Each point is a deployment: the fraction of the expert pool in
+  memory and the precision it is held at. Curves are lines of equal memory. Filled markers
+  reach the whole pool, and hollow markers can use only what they hold. Moving along a curve
+  trades residents for bits. The marker's fill is the third axis, and it costs no memory
+  (Remark~\ref{cor:reach}). The arrow anticipates a result of Section~\ref{sec:case}: on
+  the texts its settings were chosen on, a routed set is not separable from a static set about
+  twice its size.}
+  \label{fig:space}
+\end{figure}
+
+\FloatBarrier
+\section{Routed residency}
+\label{sec:method}
+
+\subsection{The policy}
+
+\begin{definition}[Routed residency]
+\label{def:policy}
+\emph{Routed residency} with settings $(K,\tau,\omega,H,\delta)$ is the deployment with reach
+$\pool$ and the following rules.
+\begin{description}
+  \item[Serving.] The router scores the whole pool, and the token is served by
+  $S_t=\topk(s,\res_t)$ with gates $g^{S_t}$. A served choice with gate below $\delta$ may be
+  skipped.
+  \item[Admission.] Every absent expert that was demanded strongly,
+  $A_t=\{e\in D_t\setminus\res_t : g^{D_t}_e\ge\tau\}$, is read from storage in the background
+  and replaces the resident that has gone longest without a demand of at least $\tau$. It
+  serves later tokens.
+  \item[Selective wait.] An absent expert demanded with gate at least $\omega$ is read before
+  the token is served \citep{son2026misses}, with its residual if it is in the hot set, and it
+  replaces a resident outside $D_t$. With $\omega=\infty$ no token ever waits.
+  \item[Initial set.] $\res_0$ is the $K$ experts with the most \emph{routed mass}, the sum
+  over calibration text of an expert's gate weight times the norm of its output.
+  \item[Precision.] Every expert has a code at a base precision. A \emph{hot set} $\hot$ of
+  $H$ experts per layer, the highest in routed mass, also has a residual code of the base
+  code's error and runs at base plus residual when resident.
+\end{description}
+\end{definition}
+
+The residual refines the code that is already in memory and is not a second copy, so that an
+expert that is promoted or demoted moves only the residual's bytes, and an expert whose
+residual is absent still runs. Skipping lowers the weights evaluated per token and saves no
+memory. Algorithm~\ref{alg:policy} states one decode step, and the memory of the policy is
+Equation~\ref{eq:memory} with $K$ residents at the base size and $H$ residuals. We choose a
+static set in the same way as $\res_0$, so that routed residency and pruning start from the
+same experts and differ only in admission.
+
+\begin{algorithm}[t]
+\caption{One decode step of a layer under routed residency with settings $(K,\tau,\omega,H,\delta)$.}
+\label{alg:policy}
+\begin{algorithmic}[1]
+\State $s\gets\mathrm{router}(x)$
+\State $D\gets\topk(s,\pool)$ \Comment{demand: what the full model would run}
+\ForAll{$e\in D\setminus\res$ with $g^D_e\ge\omega$}
+  \State read $e$ from storage in place of a resident outside $D$ \Comment{the token waits only here}
+\EndFor
+\State $S\gets\topk(s,\res)$ \Comment{served set: the best residents}
+\State $y\gets h(x)+\sum_{e\in S,\ \hat g_e\ge\delta} \hat g_e\,\hat f_e(x)$ \Comment{$\hat g$: gates renormalized over $S$}
+\ForAll{$e\in D\setminus\res$ with $g^D_e\ge\tau$}
+  \State in the background, read $e$ from storage into a spare row
+  \State point the router at $e$ and evict the resident longest without a demand of at least $\tau$
+\EndFor
+\State \Return $y$
+\end{algorithmic}
+\end{algorithm}
+
+\begin{proposition}[Limiting settings]
+\label{prop:limits}
+Let $\delta=0$ and $K\ge k$.
+\begin{enumerate}
+  \item[(a)] With $\tau=\omega=\infty$, routed residency computes the same function as the model
+  pruned to $\res_0$ at the same precision.
+  \item[(b)] With $\omega=0$ and tokens served one at a time, the output at every token is
+  that of the whole pool held at the same codes, whatever $K$ is. The routing error is zero and the token waits for
+  every miss.
+  \item[(c)] With $K=N$ there is no miss, and the deployment is the whole pool quantized at
+  the base code with $H$ experts refined.
+\end{enumerate}
+\end{proposition}
+
+\begin{proof}
+(a) No expert is admitted and none is waited for, so $\res_t=\res_0$ for every $t$, and
+Proposition~\ref{prop:frozen} applies with $Q=\res_0$. (b) Every absent member of $D_t$ is read
+before the token is served and replaces a resident outside $D_t$, of which there are enough
+because $K\ge k$, so $D_t\subseteq\res_t$ at serving time and every member of $D_t$ is held
+at its full code. The $k$ highest-scoring experts of the pool are then residents, hence
+$S_t=\topk(s,\res_t)=D_t$ with gates $g^{D_t}$, and the routing term of
+Lemma~\ref{prop:error} vanishes. (c) $\res_t=\pool$.
+\end{proof}
+
+Static pruning, exact offloading and uniform quantization are therefore three corners of one
+policy. A pruned model, an offloaded model and a quantized model can be compared inside one
+implementation, with memory held equal, by changing its settings, and for any measure of quality the best setting of $(\tau,\omega)$ on a body of text is
+at least as good on that text as pruning to the same initial set. Part (b) also says that the
+miss rule decides whether the output of the whole pool at the codes held is available, whatever
+the budget is. A machine that holds a fifth of the pool can still produce it, at the price of
+waiting. A forward pass over several tokens, such as the reading of a prompt, has the same
+property when it is split into pieces whose joint demand fits the $K$ rows.
+
+\subsection{Why re-routing is a reasonable miss rule}
+\label{sec:why}
+
+Re-routing replaces a demanded expert with one the router ranked lower.
+Lemma~\ref{prop:error} says what that costs within a layer, since the routing error grows
+with the gate weight that was moved and with the difference between the experts involved. It
+has a failure mode of its own. Substituting a coarse copy keeps the function the router chose
+and adds noise to it, while re-routing changes which function is applied, and when the missed
+expert was the only one that knew something, the substitute may be confidently wrong.
+Conjecture~\ref{conj:floor} states the consequence we observed.
+
+\subsection{The router as the switch}
+\label{sec:switch}
+
+\begin{figure}[ht]
+  \centering
+  \includegraphics[width=0.82\linewidth]{fig-system.pdf}
+  \caption{One layer under routed residency. The blue path produces the token and depends only
+  on what is already in memory. The orange path changes what will be in memory for later
+  tokens.}
+  \label{fig:system}
+\end{figure}
+
+A policy that never waits is only useful if it can be implemented without stalling a decoder,
+and in particular without the decode path taking a lock or stopping to copy a result from the
+GPU back to the CPU program that drives it (the \emph{host}). The following construction
+(Figure~\ref{fig:system}) does this, and it uses nothing beyond an MoE layer written as a router
+followed by a gather over a stacked array of experts.
+
+The residents of a layer are held as rows of one stacked array per projection, with a few
+spare rows, together with a table from experts to rows. The router keeps its weights for the
+whole pool, and a \emph{mask} adds $-\infty$ to the selection score of every absent expert. The
+decoder issues \emph{decode calls} in sequence, and each call keeps the mask and the table that
+were current when it was built, while the rows are shared by all calls and written in place.
+An expert is read only while it is absent and no read of it is in flight, the initial set is
+installed before the first call, and installs and evictions obey three ordering rules.
+\begin{description}
+  \item[R1.] To evict an expert, its mask is set to $-\infty$ for every call built from then
+  on.
+  \item[R2.] A row is overwritten only after every call that was built before the eviction of
+  its previous expert has finished.
+  \item[R3.] After all the bytes of a newly read expert are in its row, the table is pointed
+  at that row, and only then is the expert's mask cleared.
+\end{description}
+
+\begin{proposition}[One evaluation, safe installs]
+\label{prop:switch}
+In this construction, with at least $k$ residents,
+\begin{enumerate}
+  \item[(a)] the top $k$ over the masked scores is the served set $\topk(s,\res_t)$ and the
+  top $k$ over the scores without the mask is the demand $D_t$, so both come from one
+  evaluation of the router, and
+  \item[(b)] under R1 to R3, every row that a decode call routes to holds the complete bytes
+  of the expert the call's table names, for as long as the call runs.
+\end{enumerate}
+\end{proposition}
+
+\begin{proof}
+(a) The mask removes exactly the absent experts from the selection, and the scores without it
+are those of Equation~\ref{eq:moe}. (b) Let a call $c$ route to expert $e$, and let $r$ be the
+row that the table $c$ kept names for $e$. The mask of $e$ is clear in the copy $c$ kept, so
+some install of $e$ cleared it before $c$ was built. Take the last such install. By R1 no
+eviction of $e$ lies between that install and the building of $c$, since it would have set the
+mask again, and an expert is read only while it is absent and not already being read, so no
+other install of $e$ wrote the table in between. The table $c$ kept therefore names the row that this install pointed it at,
+and by R3 the bytes of $e$ were complete in that row before the mask was cleared. The row $r$ can only be overwritten after an
+eviction of $e$, which then happens after $c$ was built, and by R2 the overwrite waits until $c$
+has finished.
+\end{proof}
+
+A token therefore never waits for a read and never runs a partly written expert. The demand is
+an output of the token's own computation and can be read after the fact, so observing it does
+not stop the decoder either, and the decode graph never changes shape. The construction also
+bounds what the policy can do. An admitted expert serves a few tokens after it was demanded,
+and the resident set is fixed within a single forward pass, so it cannot adapt while a prompt is
+processed or inside a multi-token verification step of speculative decoding.
+Appendix~\ref{app:code} gives the implementation.
+
+\FloatBarrier
+\section{An order of spending}
+\label{sec:principle}
+
+Lemma~\ref{prop:error} splits the error into two terms, and Equation~\ref{eq:memory}
+prices both in the same unit. This section asks how a fixed memory should be divided between
+them.
+
+\subsection{The postulate}
+
+Write $m_b$ for the bytes of an expert at the base code, which is $m(b)$ at the base precision,
+and $m_r$ for the further bytes of a finer code. An \emph{allocation} for a layer is a set $R$
+of experts held at the base code and a set $F\subseteq R$ of them that are held at the finer
+code instead, and it uses $m_b|R|+m_r|F|$ bytes.
+
+\begin{postulate}[Additive error]
+\label{post:additive}
+There are a strictly increasing function $\varphi$ and numbers $v_e\ge0$ and $w_e\ge0$, one pair per
+expert, such that the expected error $E(R,F)$ of an allocation satisfies
+\begin{equation}
+  \varphi\bigl(E(R,F)\bigr) \;=\; \varphi_\emptyset \;-\; \sum_{e\in R} v_e \;-\; \sum_{e\in F} w_e .
+  \label{eq:additive}
+\end{equation}
+\end{postulate}
+
+Here $v_e$ is the value of holding expert $e$ and $w_e$ the further value of refining it, both
+in the units of $\varphi$. Because $\varphi$ is strictly increasing, the allocation with the largest
+total value has the smallest error, whatever $\varphi$ is. The postulate reads
+Lemma~\ref{prop:error} expert by expert, with each expert contributing to the routing term while
+it is absent and to the coding term while it is held, and it sets aside interactions between
+experts and between layers.
+
+The instance we use is the \emph{log-linear model}. Let $\rho_e$ be the share of expert $e$ in
+the gate weight a text demands, so that $u(R)=1-\sum_{e\in R}\rho_e$ is the \emph{unserved
+share} of a resident set. The model takes $\varphi=\ln$, $v_e=\kappa\rho_e$ and
+$w_e=\lambda\rho_e$ for constants $\kappa,\lambda>0$, which for an allocation without a finer
+code says
+\begin{equation}
+  \ln E(R) \;=\; \ln E(\pool) \;+\; \kappa\,u(R) .
+  \label{eq:loglinear}
+\end{equation}
+The error of the whole pool is multiplied by a fixed factor for every unit of demand left
+unserved.
+
+\begin{definition}[Knee of the code]
+\label{def:knee}
+Expert $e$ is \emph{past the knee} of the base code when $v_e/m_b\ge w_e/m_r$, and \emph{below
+the knee} otherwise.
+\end{definition}
+
+Past the knee, the first bytes spent on an expert are worth at least as much per byte as the
+next ones. Below it the base code preserves so little of what the expert computes that holding
+it is worth less per byte than refining it. In the log-linear model every expert has the same
+ratio $\theta=\lambda\,m_b/(\kappa\,m_r)$, and the code is past the knee exactly when
+$\theta\le1$.
+
+\subsection{A test of the postulate}
+\label{sec:posttest}
+
+Equation~\ref{eq:loglinear} can be checked against measurements we already have. For the first
+model of Section~\ref{sec:case}, Table~\ref{tab:frontier} gives the error of a static set at
+six resident counts, and the routing statistics behind Figure~\ref{fig:locality} give the
+unserved share of each of those sets. Table~\ref{tab:postulate} and the left panel of
+Figure~\ref{fig:order} put the two together. The logarithm of the error is a straight line in
+the unserved share, $\ln E=-1.46+2.90\,u$, which fits every one of the six budgets to within
+5\% ($R^2=0.9985$). A straight line in the error itself does not fit. It gives 0.084 for the
+whole pool, where the measurement is 0.235.
+
+The fit also predicts a measurement that it did not use. The best 144 experts per layer chosen
+separately for each text, in hindsight, leave 4.3\% of the demand unserved, for which the line
+gives 0.263, and the measured error of those sets is 0.255. That set is of a different kind from
+the six that were fitted, since it changes from text to text, so the agreement is evidence that
+the error depends on a resident set through its unserved share, as the log-linear model says. The test
+covers the routing term on one model. We have no comparable test of the coding term.
+
+\begin{table}[ht]
+\centering
+\small
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Resident set & Unserved share $u$ & Measured error & Log-linear model \\
+\midrule
+Static, 48 per layer  & 0.682 & 1.640 & 1.680 \\
+Static, 96            & 0.500 & 1.010 & 0.990 \\
+Static, 144           & 0.348 & 0.654 & 0.636 \\
+Static, 200           & 0.207 & 0.427 & 0.423 \\
+Static, 250           & 0.108 & 0.303 & 0.317 \\
+Whole pool, 384       & 0.000 & 0.235 & 0.232 \\
+\midrule
+Best 144 per text (not fitted) & 0.043 & 0.255 & 0.263 \\
+\bottomrule
+\end{tabular}
+\caption{Postulate~\ref{post:additive} on the first model. Error is the KL divergence to the
+full model in nats, at 2 bits. The model is Equation~\ref{eq:loglinear} fitted to the six static
+sets, and the last row is its prediction for a set it was not fitted on.}
+\label{tab:postulate}
+\end{table}
+
+\subsection{Concentration and locality}
+
+Two properties of a model's demand decide whether the conclusions below are of practical size,
+and both can be measured on calibration text before any deployment is built. For a text $z$ and
+a set $Q$ of $K$ experts, let $C_z(Q)=\sum_{e\in Q}\rho^z_e$ be the share of the text's demand
+that $Q$ serves.
+
+\begin{definition}[Concentration and locality]
+\label{def:locality}
+The \emph{common coverage} is $\bar C(K)=\max_{|Q|=K}\mathbb{E}_z\,C_z(Q)$, the share served by
+the best single set, and the \emph{own coverage} is $C^*(K)=\mathbb{E}_z\max_{|Q|=K}C_z(Q)$, the
+share served by the best set for each text. Demand is \emph{concentrated} to the extent that
+$C^*(K)$ is close to one for $K$ much smaller than $N$, and \emph{local to a session} to the
+extent that $C^*(K)$ exceeds $\bar C(K)$.
+\end{definition}
+
+\begin{figure}[ht]
+  \centering
+  \includegraphics[width=\linewidth]{fig-locality.pdf}
+  \caption{Concentration and session locality in DeepSeek-V4.1-Flash-1017. Left: the
+  share of a text's demanded gate weight that $K$ experts per layer would serve, for the static
+  set chosen on calibration text and for the text's own best $K$. Lines are means over 17 texts
+  and 40 layers, bands the range over texts. Right: the same at $K=144$, by layer.}
+  \label{fig:locality}
+\end{figure}
+
+Figure~\ref{fig:locality} measures both in the first model. The 144 experts per layer that
+calibration text ranks highest would serve 65\% of a text's demanded gate weight on average, and
+the text's own best 144, chosen in hindsight, would serve 96\%. The gap is present in every
+layer. Locality does not mean a small footprint, since a text touches about 264 of the 384
+experts of a layer at least once, so the tail of demand is long and thin, which is the case for
+admitting only on strong demand.
+
+\subsection{The order}
+
+\begin{theorem}[Order of spending]
+\label{thm:order}
+Assume Postulate~\ref{post:additive}, and index the experts so that
+$v_1\ge v_2\ge\dots\ge v_N$.
+\begin{enumerate}
+  \item[(a)] \textbf{Precision first, below the knee.} If every expert is below the knee and
+  $K'=K\,m_b/(m_b+m_r)$ is an integer, then holding experts $1,\dots,K'$ at the finer code has
+  strictly lower error than holding any $K$ experts at the base code, in the same memory.
+  \item[(b)] \textbf{Greedy is optimal, past the knee.} If every expert is past the knee, list
+  the $2N$ purchases ``hold $e$'' (value $v_e$, size $m_b$) and ``refine $e$'' (value $w_e$,
+  size $m_r$) in order of decreasing value per byte, with ties resolved in favor of holding.
+  Every initial segment of the list is an allocation, and no allocation that uses at most as
+  much memory has lower error. For a memory between two segments, the longer segment that fits
+  is within the value of one purchase of the optimum, in the units of $\varphi$.
+  \item[(c)] \textbf{Residents, then bits.} Under the assumption of (b), let
+  $w^*=\max_e w_e/m_r$ and $K^*=\bigl|\{e : v_e/m_b\ge w^*\}\bigr|$. For every memory $\ell\,m_b$
+  with $\ell\le K^*$, holding experts $1,\dots,\ell$ and refining none is optimal. Beyond it, every
+  expert in the refined set of a segment satisfies $w_e/m_r\ge v_{e'}/m_b$ for every expert
+  $e'$ that the segment does not hold.
+\end{enumerate}
+\end{theorem}
+
+\begin{proof}
+By Equation~\ref{eq:additive}, and because $\varphi$ is increasing, minimizing the error is
+maximizing the total value $\sum_{e\in R}v_e+\sum_{e\in F}w_e$.
+
+(a) Any $K$ experts at the base code have value at most $\sum_{i\le K}v_i$. Below the knee
+$w_i>v_i\,m_r/m_b$ for every $i$, so the refined allocation has value
+\[
+  \sum_{i\le K'}(v_i+w_i) \;>\; \frac{m_b+m_r}{m_b}\sum_{i\le K'}v_i
+  \;=\; \frac{K}{K'}\sum_{i\le K'}v_i \;\ge\; \sum_{i\le K}v_i ,
+\]
+where the last step holds because the mean of the $K'$ largest values is at least the mean of
+the $K$ largest. Both allocations use $K\,m_b$ bytes.
+
+(b) Consider the relaxation in which the $2N$ purchases may be made independently of one
+another and in any fraction. It is a fractional knapsack, whose optimum for any capacity takes
+the purchases in order of decreasing value per byte. Every allocation is a feasible point of
+the relaxation with the same value, so the relaxation bounds every allocation from above. An
+initial segment of the list is integral, and it is an allocation because ``hold $e$'' precedes
+``refine $e$'' for every $e$, by the knee condition and the tie rule. A segment of total size
+$B_j$ and value $G_j$ therefore attains the bound for capacity $B_j$. For
+$B_j\le B<B_{j+1}$ the bound is $G_j$ plus a proper fraction of the value of purchase $j+1$.
+
+(c) Under the tie rule, the purchases that precede the first refinement in the list are the
+holds whose value per byte is at least $w^*$, and there are $K^*$ of them, so the first $K^*$
+segments consist of holds alone and (b) applies to each. The last claim is the ordering of the
+list itself, since every purchase inside a segment has at least the value per byte of every
+purchase outside it.
+\end{proof}
+
+In the log-linear model the theorem reads as follows. Below the knee, more bits come before
+more experts. Past the knee, memory goes to residents alone until
+$K^*=\bigl|\{e:\rho_e\ge\theta\rho_1\}\bigr|$ of them are held, the point at which the next
+resident would serve a share of demand less than $\theta$ times that of the most used expert.
+After that both uses are bought, in order of value per byte, and the refined set consists of
+experts whose share is at least $1/\theta$ times that of the best expert not held. When demand
+is concentrated that set is small. Part (a) does not use that the finer code is built on the
+base code. It holds for any finer code of size $m_b+m_r$ whose value for expert $e$ is
+$v_e+w_e$, including a code fitted separately. We do not estimate $K^*$ here, because it needs
+the value of the finer code expert by expert, which our measurements do not isolate. Its
+testable consequence is Corollary~\ref{cor:crossover} below, and the right panel of
+Figure~\ref{fig:order} shows the measured gains it concerns.
+
+\begin{figure}[ht]
+  \centering
+  \includegraphics[width=\linewidth]{fig-order.pdf}
+  \caption{Section~\ref{sec:principle} on the first model. Left: the test of
+  Postulate~\ref{post:additive}. Points are static sets of $K$ experts per layer, the line is
+  Equation~\ref{eq:loglinear} fitted to them, and the square is the best 144 experts per text,
+  which was not fitted. Right: the measured gain per gigabyte of expert memory, for the next
+  residents under routed residency at 2 bits and for a hot set of 32 experts at 4 bits added to
+  the whole pool. The gain from residents falls by a factor of about thirty across the range.
+  The band marks the budgets between which the tested allocations change rank.}
+  \label{fig:order}
+\end{figure}
+
+The middle of the order runs against the habit of keeping fewer experts at higher precision.
+SliceMoE makes the same observation for an expert cache \citep{choi2025slicemoe}, and general
+results on compression favor more parameters at lower precision down to about 4 bits
+\citep{dettmers2022case,kuzmin2023pruning}. Two studies of other models and codes locate a
+knee. \citet{jha2026half} find that a half-pruned model beats the full model quantized to the
+same size only where the full model would need fewer than 3 bits per weight, and ProQuant
+\citep{chen2026proquant} replaces the 1-bit option of a mixed-precision search with removal of
+the expert. The theorem adds where the preference for more experts begins, at the knee, and
+where it ends, at $K^*$.
+
+Experiments rarely search all allocations. They compare a flat allocation with one that gives
+up a few residents for a hot set, and the theorem has a consequence for that comparison.
+
+\begin{corollary}[One change of rank]
+\label{cor:crossover}
+Assume Postulate~\ref{post:additive}. Fix $n$ and $q$ with $n\,m_b=q\,m_r$, and let $U$ be the
+$q$ experts with the largest $w_e$. Start from the allocation that holds experts $1,\dots,K$
+and refines none, with $U\subseteq\{1,\dots,K-n\}$. Giving up residents $K-n+1,\dots,K$ for
+the finer code on $U$ changes $\varphi$ of the error by
+\[
+  \Delta(K) \;=\; \sum_{i=K-n+1}^{K} v_i \;-\; \sum_{e\in U} w_e ,
+\]
+which is nonincreasing in $K$. If the trade lowers the error at some $K$, it lowers it at every
+larger $K$.
+\end{corollary}
+
+\begin{proof}
+The trade keeps memory equal, removes the values $v_{K-n+1},\dots,v_K$ and adds the values
+$w_e$ for $e\in U$. The first sum is nonincreasing in $K$ because the $v_i$ are, and the second
+does not depend on $K$.
+\end{proof}
+
+\subsection{What reach is worth}
+
+Let texts $z$ be drawn from a distribution, suppose Postulate~\ref{post:additive} holds on
+each text with the same $\varphi$, its own $\varphi_\emptyset$ and its own values $v^z_e$, all
+of finite expectation, and write $V_z(Q)=\sum_{e\in Q}v^z_e$ for a set $Q$ of $K$ experts.
+
+\begin{proposition}[Locality gap]
+\label{prop:locality}
+At the base code, the lowest expected value of $\varphi(E)$ over resident sets that are the
+same for every text exceeds the lowest over resident sets that are fixed within a text and
+chosen per text by
+\begin{equation}
+  \Lambda(K) \;=\; \mathbb{E}_z \max_{|Q|=K} V_z(Q) \;-\; \max_{|Q|=K}\,\mathbb{E}_z V_z(Q) \;\ge\; 0 ,
+\end{equation}
+with equality only if a single set is optimal for almost every text. A pruned model cannot
+recover any of $\Lambda(K)$, and a deployment whose set is fixed within a text recovers part
+of it only if its reach contains the sets of more than one text.
+\end{proposition}
+
+\begin{proof}
+For every fixed $Q$ and every $z$, $V_z(Q)\le\max_{|Q'|=K}V_z(Q')$. Taking expectations and
+then the maximum over $Q$ gives $\Lambda(K)\ge0$, with equality only if the maximizing $Q$
+attains the inner maximum almost surely. A pruned model holds one set for all texts, by
+Proposition~\ref{prop:frozen}. A deployment whose resident sets differ between two texts holds,
+over time, experts outside any single $K$-set, and they must lie within its reach.
+\end{proof}
+
+In the log-linear model $\Lambda(K)=\kappa\,\bigl(C^*(K)-\bar C(K)\bigr)$, the constant of
+Equation~\ref{eq:loglinear} times the gap between the own and the common coverage of
+Definition~\ref{def:locality}. Figure~\ref{fig:locality} shows that gap for a common set chosen
+on calibration text, which is at least the gap for the best common set. Reach costs no memory
+by Remark~\ref{cor:reach}, so the
+gap is available at the price of storage traffic alone. A dynamic set that also changes within
+a text could recover more than $\Lambda(K)$.
+
+\subsection{A conjectured limit}
+
+The statements above concern an average error. Generation is less forgiving, because a model
+that continues from its own output cannot recover from a token that is confidently wrong.
+
+\begin{conjecture}[Residency floor]
+\label{conj:floor}
+Under the re-route rule the teacher-forced divergence from the full model does not determine
+the success of free-running generation. There is a resident count $K_0$, depending on the
+model, below which a deployment succeeds significantly less often than a deployment of equal
+divergence that holds more residents, and from which equal divergence gives equal success.
+\end{conjecture}
+
+Our reason for the conjecture is the failure mode of Section~\ref{sec:why}. A re-routed choice
+occasionally yields a confidently wrong token, such errors are concentrated in a few positions,
+and an average divergence under forced context barely registers them. By
+Proposition~\ref{prop:limits}(b) the floor belongs to the miss rule, since with $\omega=0$ the
+output is that of the whole pool at the codes held and does not depend on $K$ at all. Theorem~\ref{thm:order} should accordingly be read as
+applying above the floor of the miss rule in use.
+
+\subsection{Conditions and predictions}
+
+The theorem rests on Postulate~\ref{post:additive}. For its conclusions to be useful in a
+deployment, four conditions are needed as well. (i) The pool is wide and activation sparse,
+$k\ll N$, so that a resident set much smaller than the pool still offers good substitutes.
+(ii) Demand is concentrated and local to a session
+(Definition~\ref{def:locality}), so that the values $v_i$ fall
+quickly and the resident set can follow a text. (iii) A base code exists past the knee at a
+size that leaves room for breadth. (iv) Storage is fast enough to carry the admission traffic at
+the decoding speed. The current models in Figure~\ref{fig:archs} all have the wide, sparse
+pools of (i). We expect the order to fail for narrow pools. With eight experts and two active,
+removing residents removes a quarter of the layer at a time, substitutes are poor, and
+precision should come first throughout.
+
+For a model that meets the conditions, the statements of this section and the last make four
+predictions.
+\begin{enumerate}
+  \item \textbf{Reach.} With the same codes and the same number of experts in memory, a routed
+  set with a suitable admission threshold is at least as close to the full model as a static
+  set, and the two coincide at $K=N$ (Proposition~\ref{prop:limits}). Where demand is local
+  to a session we expect a margin of the order of the locality gap, which
+  Proposition~\ref{prop:locality} gives for sets that are fixed within a text.
+  \item \textbf{Knee.} Below the knee of a code, fewer experts at a finer code beat more
+  experts at the coarser one in the same memory (Theorem~\ref{thm:order}a).
+  \item \textbf{Crossover.} At equal memory, giving up residents for a finer code on the most
+  used experts loses at small resident counts and wins at large ones, with one change of rank,
+  and the hot set that pays is small (Theorem~\ref{thm:order}c and
+  Corollary~\ref{cor:crossover}).
+  \item \textbf{Floor.} Under re-routing, generation fails below some resident count at which
+  the divergence gives no warning. Waiting for every miss removes the failure
+  (Proposition~\ref{prop:limits}b), so waiting for the strongly demanded experts should reduce
+  it (Conjecture~\ref{conj:floor}).
+\end{enumerate}
+
+\FloatBarrier
+\section{Evidence on two models}
+\label{sec:case}
+
+This section returns to the aim of the introduction. It tests the four predictions on a model
+that does not fit in the machine it runs on, repeats two of them on a second model, and reports
+what that machine then does.
+
+\subsection{Setup}
+\label{sec:setup}
+
+\paragraph{First model.} DeepSeek-V4.1-Flash-1017 (DS-4.1-1017) \citep{deepseek2026v41flash} has 40 MoE
+layers, each with 384 routed experts of which six are active. Its routed experts hold 544
+billion parameters, which is 289\,GB at the released precision of 4.25 bits per weight (written
+4 bits below) and 141\,GB at 2 bits. The released model is our reference, the \emph{full model}.
+Every expert is coded once at 2 bits with the E8P lattice codebook of QuIP\#
+\citep{tseng2024quipsharp}, and the residuals of the hot set are 1-bit lattice codes of the
+2-bit code's error. A \emph{static set} is the $K$ experts with the most routed mass at 2 bits,
+never changed, which is pruning with our codes and, by Proposition~\ref{prop:limits}(a), routed
+residency with $\tau=\omega=\infty$. The \emph{pruned checkpoint} is the model pruned with REAP
+\citep{lasby2025reap} to 192 experts per layer and kept at 4 bits, and its 192 experts recoded
+at 2 bits are the \emph{pool of 192}.
+
+\paragraph{Second model.} GLM-5.3-Flash \citep{zai2026glm53flash} has 288 experts per layer
+with eight active, 42 routing layers, a router that scores experts with a sigmoid and a
+correction bias, and a different attention design. It is tested under forced context only, on
+the same texts, with the settings of the first model unchanged
+(Appendix~\ref{app:second}).
+
+\paragraph{Measurement.} Quality is the KL divergence from the full model's next-token
+distribution to the compressed model's, in nats, with both models given the same preceding text
+at every position, on the first 1{,}024 tokens of 17 texts from ten domains, with calibration
+text kept separate. We call these the \emph{tuning texts}, because the policy's settings were
+chosen on them. The divergence is zero for the full model. For scale, the whole pool at our
+2-bit codes scores 0.235, and the pruned checkpoint, which holds half the experts at 4 bits in
+144\,GB, scores 0.389. Differences are paired by text, with a 95\% bootstrap interval over texts in
+brackets. Policies are compared in a simulator that runs the real forward pass with the
+residency decisions of Algorithm~\ref{alg:policy} applied per token and layer. Generation and
+speed are measured on a running system, an extension of an existing MLX runtime
+\citep{mlx,omlx}, on the target device of the introduction, a MacBook Pro with an M4 Max and
+128\,GB of unified memory. Appendix~\ref{app:setup} gives the details.
+
+\paragraph{Order of events.} The formal statements of Sections~\ref{sec:space}
+to~\ref{sec:principle} were written after every run reported here. An informal version of the
+order of spending preceded the second model's runs, which are therefore the only check of it on
+data that did not shape it, and the fourth prediction restates a finding of the first model's
+data.
+
+Table~\ref{tab:predictions} summarizes the outcome, and the rest of the section takes the
+predictions in turn.
+
+\begin{table}[ht]
+\centering
+\small
+\begin{tabular}{@{}p{0.11\linewidth}p{0.13\linewidth}p{0.70\linewidth}@{}}
+\toprule
+Prediction & Tested on & Outcome \\
+\midrule
+Reach & Both models & A routed set is closer to the full model than a static set of the same
+size at every budget tested: five on the first model, two of them rescored on held-out texts,
+and three on the second, in every text \\
+Crossover & Both models & One change of rank on each model, between 38 and 52\% of the pool
+resident on the first and between 37.5 and 52\% on the second. At 250 residents on the first,
+and at 150 and 188 on the second, hot sets of different sizes are within 0.01 of one another \\
+Knee & First model & 192 experts at 1 bit lose to 96 experts at 2 bits in the same memory,
+the outcome of Theorem~\ref{thm:order}(a) for a code below its knee \\
+Floor & First model & Observed on one coding request, between 96 and 120 of 384 residents
+against the pruned checkpoint and between 120 and 144 against the full model. A selective wait
+restores working code \\
+\bottomrule
+\end{tabular}
+\caption{The four predictions of Section~\ref{sec:principle}, the models each was tested on,
+and the outcome. The two that were tested on both models come first.}
+\label{tab:predictions}
+\end{table}
+
+\subsection{Reach}
+\label{sec:frontier}
+
+\begin{figure}[ht]
+  \centering
+  \includegraphics[width=0.84\linewidth]{fig-frontier.pdf}
+  \caption{First model: distance to the full model against the memory held by routed experts.
+  Both curves use the same 2-bit codes and the same number of experts in memory, marked on each
+  point. The routed set may exchange its experts for others in the pool, and the static set may
+  not. Diamonds are the pruned checkpoint at 4 bits and its experts at 2 bits. The star is
+  routed residency with a third bit on 64 hot experts. The dashed line is the expert memory of a
+  128\,GB machine. Points there are simulated, and the largest configuration we served held 200
+  residents.}
+  \label{fig:frontier}
+\end{figure}
+
+\begin{table}[ht]
+\centering
+\small
+\begin{tabular}{@{}rrccl@{}}
+\toprule
+Residents $K$ & Memory & Static set & Routed residency & Difference \\
+\midrule
+ 48 &  18\,GB & 1.640 & 0.582 & $-1.058$ \ci{-1.365}{-0.832} \\
+ 96 &  35\,GB & 1.010 & 0.390 & $-0.619$ \ci{-0.829}{-0.460} \\
+144 &  53\,GB & 0.654 & 0.320 & $-0.333$ \ci{-0.472}{-0.229} \\
+200 &  74\,GB & 0.427 & 0.279 & $-0.148$ \ci{-0.246}{-0.078} \\
+250 &  92\,GB & 0.303 & 0.254 & $-0.048$ \ci{-0.092}{-0.016} \\
+384 & 141\,GB & 0.235 & 0.235 & \\
+\bottomrule
+\end{tabular}
+\caption{First model: KL to the full model (nats) for a static set and for routed residency
+with the same number of experts per layer in memory, at 2 bits.}
+\label{tab:frontier}
+\end{table}
+
+With identical codes and the same number of experts in memory, routed residency is closer to
+the full model than a static set at every budget, and the difference shrinks toward zero as the
+resident set approaches the pool (Figure~\ref{fig:frontier}, Table~\ref{tab:frontier}). On 36
+held-out texts, on which no setting was chosen, the difference at 144 residents is larger
+($-0.503$ \ci{-0.631}{-0.383}, in 35 of 36 texts). The second model behaves the same way at its
+released precision, where no code is involved. At a quarter, three eighths and about half of
+its pool the differences are $-0.628$, $-0.317$ and $-0.171$, in each of the 17 texts
+(Table~\ref{tab:second}).
+
+Read along the memory axis, a routed set on the first model is not separable from a static set
+1.7 to 2.1 times its size on the tuning texts. The held-out texts qualify this. They are mostly
+short, a routed set starts as the static set and needs demand to depart from it, and on them
+144 routed residents are worse than 250 static ones. On the second model, under forced context, a routed set is not
+separable from a static set 1.4 times its size and is worse than one twice its size. A set of
+108 experts chosen per text in hindsight holds 85\% of the text's gate weight there, against
+96\% for the corresponding set in the first model, so even the best set per text leaves more
+of that model's demand unserved.
+
+Reach can also be set against residency directly. On the first model, 144 residents drawn from
+the whole pool, in 53\,GB, are closer to the full model than the entire pool of 192 held in
+memory at once, in 71\,GB (0.320 against 0.486).
+
+A list of experts frozen for one kind of text loses on another, which is the case for reach in
+its plainest form. A published build of this model keeps 192 experts per layer that were chosen
+for code generation \citep{daslab2026coder}. As a static set at our codes on the tuning texts,
+which span ten domains, that list scores 0.609, against 0.456 for the 192 experts with the most
+routed mass on calibration text from those domains, and 73 experts with a selective wait score
+0.279. The comparison concerns the list of experts and says nothing of the build itself, whose
+weights we did not score. Appendix~\ref{app:reach} has the held-out table, the breakdown by
+domain and the comparison of pool widths.
+
+\subsection{The knee and the crossover}
+\label{sec:bits}
+
+\begin{figure}[ht]
+  \centering
+  \includegraphics[width=0.9\linewidth]{fig-bits.pdf}
+  \caption{First model: more bits against more residents at equal expert memory. Each row
+  removes residents from a 2-bit configuration and spends their memory on a hot set. Points are
+  the paired difference in KL, bars the 95\% interval over texts. Left of zero, bits win.}
+  \label{fig:bits}
+\end{figure}
+
+Inside the pool of 192, all 192 experts at 1 bit are far worse than 96 experts at 2 bits in
+the same memory (1.172 against 0.801). This is the comparison of Theorem~\ref{thm:order}(a)
+with a 1-bit base code, a 2-bit code of twice the size, $K=192$ and $K'=96$, and its outcome is
+the one the theorem gives for a base code below its knee, and we take it to place the knee of
+our codes between 1 and 2 bits.
+
+Past the knee, Figure~\ref{fig:bits} holds memory fixed and moves it from residents to a hot
+set. Giving up 16 of 96 residents for a third bit on 32 hot experts makes the model worse
+($+0.014$). The same trade is level at 144 residents ($-0.004$), and a hot set of 64 wins at 200
+residents ($-0.023$) and at 250 ($-0.039$). The tested allocations change rank once, between
+144 and 200 residents, which are 38 and 52\% of the pool. The second model, with codes fitted
+to it by the same method and nothing tuned, shows the same pattern (Table~\ref{tab:secondbits}).
+With 32 hot experts the trade loses at 72 residents ($+0.045$), is level at 108 ($-0.009$) and
+wins at 150 ($-0.038$) and 188 ($-0.043$), a change of rank between 37.5 and 52\% of its pool,
+and with 64 hot experts it loses at 108, is level at 150 and wins at 188. The budgets
+were set at the same shares on both models, so this places both crossovers in the same interval
+of tested shares and no more closely. Where the trade pays, a small hot set is enough. At 250
+residents on the first model, hot sets of 32, 64 and 96 experts per layer are within 0.01 of one
+another.
+
+The second model also shows the middle of the order at a larger scale. In the memory of 72
+experts per layer at its released 8 bits, all 288 experts at 2 bits are closer to the full model
+by 0.221, in 16 of 17 texts. Appendix~\ref{app:bits} gives every configuration, a refit of the
+first model's codes, and the comparison with the pruned checkpoint, which spends its memory the
+opposite way.
+
+\subsection{The floor}
+\label{sec:generation}
+
+\begin{figure}[ht]
+  \centering
+  \includegraphics[width=0.8\linewidth]{fig-generation.pdf}
+  \caption{First model: sampled scripts that run correctly against residents per layer. Counts
+  are correct samples of 8 or of 24, and bars are 95\% Wilson intervals. The line and band are
+  the pruned checkpoint at 4 bits (18 of 24), the dashed line the full model (22 of 24). The
+  triangle is routed residency with speculative decoding, the square a static set of the same
+  2-bit experts with that decoder off.}
+  \label{fig:generation}
+\end{figure}
+
+To see whether the divergence predicts what the model does when it continues from its own
+output, we sampled one coding request on the running system and counted the scripts that run and
+give the right output (Figure~\ref{fig:generation}). With 144 or more residents, which is
+53\,GB of experts, routed residency writes a working script as often as the pruned checkpoint
+does with 144\,GB of experts (17 to 21 correct samples of 24 against 18) and is not separable
+from the full model (22 of 24). At 96 residents, in 35\,GB, the divergence still matches the
+pruned checkpoint's (0.390 against 0.389), yet 4 of 24 samples are correct against 18. The failures are mostly misspelled identifiers and answers
+that never finish, and they track the share of demand that is re-routed, which is 35\% at 48
+residents, 25\% at 96 and 10\% at 200. Against the pruned checkpoint the floor of
+Conjecture~\ref{conj:floor} lies between 96 and 120 of 384 residents on this request, the
+only one we sampled below 144 residents, and against the full model it lies between 120 and
+144.
+
+\label{sec:dial}
+By Proposition~\ref{prop:limits}(b) there is no floor at $\omega=0$, which leaves open how
+small $\omega$ must be. We served the same request at the resident counts that our memory account gives machines
+of 64, 96 and 128\,GB, with the smaller machines emulated. Over the three budgets, re-routing
+produced a working script in 17 of 30 requests, a selective wait in 46 of 50, and waiting for
+every miss in 30 of 30 (Table~\ref{tab:dial}). At 73 residents, which is 19\% of the pool and what a
+64\,GB machine can hold, re-routing produced none of ten, a wait at $\omega=0.3$ produced nine of ten at two thirds of
+the speed, and waiting for every miss produced ten of ten at a quarter of it. In the simulator
+the wait at $\omega=0.3$ takes 73 residents to the divergence of 200 residents under re-routing.
+Appendix~\ref{app:floor} has the tables.
+
+\subsection{The running system}
+\label{sec:serving}
+
+The running system serves DeepSeek-V4.1-Flash-1017 on the 128\,GB machine with every one of
+its 384 experts per layer reachable, although the experts need 141\,GB at 2 bits, and it does so
+at the speed of a pruned model. Over five server launches of each configuration, with 144
+residents drawn from the whole pool, routed residency decoded at medians of 28.3, 28.9 and 28.0
+tokens per second on three requests and a static set of the same size at 27.5, 27.5 and 26.4,
+with overlapping ranges, so the construction of Section~\ref{sec:switch} costs no decode speed
+that we can resolve. A build of the same model that was pruned and quantized for coding, served
+by another runtime, solved 97 of 100 trials on a subset of a public coding benchmark, more than
+any of our configurations, so we claim no advantage in accuracy over other systems. On that
+benchmark, at equal resident count and equal codes, routed residency solved 88 trials and the
+static set 62. Appendices~\ref{app:serving} and~\ref{sec:headtohead} have the details.
+
+\FloatBarrier
+\section{Discussion}
+\label{sec:discussion}
+
+The statements of this paper differ in how far they reach. Lemma~\ref{prop:error} and
+Propositions~\ref{prop:frozen}, \ref{prop:limits} and~\ref{prop:switch} hold for every MoE layer of the form of Equation~\ref{eq:moe}, with gates
+normalized over the selected experts, implemented as a router followed by a gather over stacked
+experts, which is how MoE layers are implemented in the runtimes we know. Theorem~\ref{thm:order},
+Corollary~\ref{cor:crossover} and Proposition~\ref{prop:locality} hold wherever
+Postulate~\ref{post:additive} does, and where their thresholds fall depends on the model and the
+code. The share of routed mass by rank, its stability within a text, and the error of a
+candidate code can all be examined for a new model on calibration text before any deployment is
+built, although we did not validate such a check here. Conjecture~\ref{conj:floor} is an
+empirical finding about how one router and one set of experts fail, and we have no theory of
+where the floor lies.
+
+A model with fewer, larger experts has less concentration and poorer substitutes. A better
+1-bit code would move the knee, and a model trained with expert dropout or with nested precision
+in mind \citep{wei2026matmoe} would tolerate re-routing or coarse copies better than one that
+was not.
+
+Taken together, and on the evidence of these two models, the results give a procedure for a
+machine with a given memory. Choose the coarsest code that is past its knee, which for our
+codes is 2 bits. Keep every expert reachable on storage, which costs no memory. Hold as many
+experts per layer as the memory allows, starting from those with the most routed mass. Spend
+memory on residuals for the most used experts only once roughly half the pool is resident,
+which is where the two uses changed rank on both models. If the resident count falls below the
+floor of the model, about a third of the pool on the first model, wait for the strongly
+demanded experts and accept the lower speed.
+
+For those who build runtimes, Remark~\ref{cor:reach} means that a runtime that offloads
+experts has no reason to prune them as well, and Proposition~\ref{prop:limits} means that the
+miss rule can be a setting. In the construction of Section~\ref{sec:switch}, waiting and
+re-routing differ only in what is done with a missed choice, and the right one depends on the
+residency the machine affords. For those who build models, the measurements of
+Appendix~\ref{sec:admission} suggest that the most valuable signal a model could expose is a
+cheap predictor of the experts a prompt will need, because what routed residency lacks is
+knowledge of those experts at the start of a text.
