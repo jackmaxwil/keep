@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# X1 follow-up on the same pod, after x1_pod.sh: is 96 better picked in one pass on the full model's
+# X1 follow-up on the same pod, after prune_twice_pod.sh: is 96 better picked in one pass on the full model's
 # routing (fm96), or in two with the routing re-measured on the 192 it comes from (pf96)?
-# Needs /workspace/x1/fm-96.json and the checkpoint already copied to $HF by x1_pod.sh.
+# Needs /workspace/x1/fm-96.json and the checkpoint already copied to $HF by prune_twice_pod.sh.
 set -euo pipefail
 W=/workspace; KIT=$W/keep/scripts/runpod/v41_reap; X=$W/x1; HF=${HF:-/root/v41-hf}
 export PYTHONPATH=$W/keep/src HF

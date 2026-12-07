@@ -21,3 +21,7 @@ native/vq_nax_ext/build/
 # Machine-local state
 AGENTS.local.md
 .keep-heavy-job.lock
+
+# arXiv upload bundle, rebuilt from the paper directory
+docs/deepseek-v4-flash/paper/arxiv/
+docs/deepseek-v4-flash/paper/arxiv-submission.tar.gz

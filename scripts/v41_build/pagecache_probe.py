@@ -15,7 +15,7 @@ because no read is cold after the first.
 Each trial writes its own file with F_NOCACHE, so its pages start out of the page cache
 (checked with mincore). Prints one JSON line per measurement.
 
-    ~/Development/_refs/omlx/.venv/bin/python scripts/v41_build/k5_pagecache.py DIR [--gb 2]
+    ~/Development/_refs/omlx/.venv/bin/python scripts/v41_build/pagecache_probe.py DIR [--gb 2]
 """
 
 import argparse
