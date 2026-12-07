@@ -3,14 +3,14 @@
     python3 rewrite/assemble.py        (run in the paper directory)
 
 The new sections are rewrite/main.tex and rewrite/tail.tex. Everything else is cut from
-paper-before-rewrite-2026-12-07.tex by anchor and moved to the appendix with the edits below.
+rewrite/previous.tex, the paper as it stood before the rewrite of 2026-12-07, by anchor and moved to the appendix with the edits below.
 """
 
 import re
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-OLD = (HERE.parent / "paper-before-rewrite-2026-12-07.tex").read_text()
+OLD = (HERE / "previous.tex").read_text()
 
 
 def cut(start: str, end: str, after: str = "") -> str:

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # X1 on one GPU pod: "prune twice" at the first cut (384 -> 288 -> 192 -> 96), scored against the
-# shipped REAP tables. Plan: docs/deepseek-v4-flash/2026-11-09-routed-precision-plan.md, section 7.
+# shipped REAP tables.
 #
 # The volume already holds everything (a CPU pod put it there, so the GPU starts work at once):
 #   /workspace/v41-hf      the pinned checkpoint, fetch verified

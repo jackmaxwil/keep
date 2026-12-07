@@ -6,7 +6,7 @@ a critical pressure level or at ``--max-swap-gb`` of swap. Writes ``requests.jso
 request) and ``samples.jsonl`` (every 5 s: memory taken here, swap, pageouts, compressor, free
 pages, pressure level, the server's footprint) into ``--out``. Standard library only.
 
-    python d3_pressure.py --pid SERVER_PID --request REQ.json --out DIR
+    python memory_pressure.py --pid SERVER_PID --request REQ.json --out DIR
 """
 
 import argparse

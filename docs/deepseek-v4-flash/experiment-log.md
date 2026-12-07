@@ -613,7 +613,7 @@ to 100; partial credit only for measured progress).
   with async promotion), DyMoE (2603.19172), HOBBIT and MC-MoE. Per-token precision with nested
   codes is no longer new by itself. What is left to claim: the nested residual as the offloaded
   unit, tier 0 in the same policy, and the regime at 2 bits and below. Details and the full plan to
-  100%: [2026-11-09-routed-precision-plan.md](2026-11-09-routed-precision-plan.md).
+  100%: 2026-11-09-routed-precision-plan.md (a plan since removed from the repository, kept in its history).
 - The session restart killed both fits (sidecar at layer 9, nested at layer 8). The nested fit
   resumed; the sidecar fit is sequential and restarted from layer 0. Jobs now run detached from
   `~/Models/v41-reap-run/jobs/` so a session exit cannot stop them.
@@ -625,7 +625,7 @@ to 100; partial credit only for measured progress).
 - Headline changed (Jack, 2026-11-09): *Offload the Residual, Not the Expert: Unifying Pruning, Quantization and Offloading in MoE Inference*. The rubric and its weights are unchanged; item 4's
   comparison against a separate-copy cache is now the title's own claim.
 - Survey of the older KEEP documents, this campaign's findings with bootstrap intervals, and the
-  candidate levers X1–X7: [2026-11-09-keep-findings-and-levers.md](2026-11-09-keep-findings-and-levers.md).
+  candidate levers X1–X7: 2026-11-09-keep-findings-and-levers.md (a note since removed from the repository, kept in its history).
   Bootstrap (positions, paired): selection on pruned routing −0.177 KL [−0.200, −0.148]; second
   prune pass −0.024 [−0.034, −0.012]; static allocator at 288 against 144 at 2 bits −0.003
   [−0.009, +0.005].
@@ -644,7 +644,7 @@ to 100; partial credit only for measured progress).
   24 sessions, about 256K tokens), keep the top 192 by the new mass (`pt-192`), repeat once to 96
   (`pt-96`), then score five students against the teacher on 54 eval sessions: shipped REAP-50,
   one-pass total mass at 192 (`fm-192`, the criterion alone; it overlaps REAP-50 by 76.5%),
-  `pt-192`, the Mac's 96 inside REAP-50 (`pm-96`), and `pt-96`. Script: `x1_pod.sh`.
+  `pt-192`, the Mac's 96 inside REAP-50 (`pm-96`), and `pt-96`. Script: `prune_twice_pod.sh`.
 - Runpod, US-NE-1 (H100 SXM Low there, RTX PRO 6000 as fallback, CPU pods available): network volume
   `yqazs7aqe6` (600 GB) and CPU pod `hd0czk7klgonpi` (4 vCPU, $0.12/h) for the 510 GB fetch, the
   wheels and the inputs, so the GPU pod starts on GPU work. Estimated GPU time 6.5–7.5 h at
@@ -682,14 +682,14 @@ to 100; partial credit only for measured progress).
   - 15 minutes: my readiness probe compared the proxy's reply to a prefix, and the reply starts
     with a terminal escape sequence, so it waited out all its tries on a pod that was already up.
   - One failed launch: the Ubuntu 24.04 image marks the system Python as externally managed
-    (`PIP_BREAK_SYSTEM_PACKAGES=1` in `x1_pod.sh`).
+    (`PIP_BREAK_SYSTEM_PACKAGES=1` in `prune_twice_pod.sh`).
   - 50 minutes: the smoke test sat at 0% GPU. The network volume reads one stream at about
     120 MB/s and a random 256-byte row in 2–3 ms; the loader reads shards through one mmap and
     the Engram lookup faults in rows one page at a time. Sixteen parallel streams read 3.2 GB/s
     across files and 1.1 GB/s inside one file.
-- Fix: container disk raised from 50 to 560 GB (restarts the container), and `x1_pod.sh` copies
+- Fix: container disk raised from 50 to 560 GB (restarts the container), and `prune_twice_pod.sh` copies
   the checkpoint to the container's own disk with 16 parallel `cp` and checks the byte total
-  (`LOCAL_HF=/root/v41-hf`; `pod.sh` and `x1_pod.sh` take `HF` from the environment). The copy took
+  (`LOCAL_HF=/root/v41-hf`; `pod.sh` and `prune_twice_pod.sh` take `HF` from the environment). The copy took
   7 minutes for 476 GB. Smoke then passed: 16,384 tokens in 447 s, 48.1 GB peak GPU memory.
 - For W4b and any later pod on this volume: budget the 7-minute copy, create the pod with a
   560 GB container disk from the start, and probe readiness by substring.
@@ -749,9 +749,9 @@ What it says:
   Mac's pick 1.163 and prune-twice 1.154. Total mass against REAP-50: −0.184, session-level 95%
   interval −0.277 to −0.128, better in 36 of 54 sessions; english-chat is worse (0.448 → 0.572).
   Tables, intervals and the reading are in the
-  [findings note](2026-11-09-keep-findings-and-levers.md), section 5.1. Outputs:
+  findings note (a note since removed from the repository, kept in its history), section 5.1. Outputs:
   `~/Models/v41-reap-run/x1/pod/` (scores, tables, per-position eval files, 2.4 GB).
-- Follow-up on the same pod while it was hot (`x1b_pod.sh`): 96 experts in one pass on full-model
+- Follow-up on the same pod while it was hot (`prune_twice_followup_pod.sh`): 96 experts in one pass on full-model
   routing (`fm96`, keeps 74.0% of mass) against two passes through `fm192` (`pf96`, 81.2% of the
   192's mass).
 - Jack approved re-basing on the total-mass 192 and asked for a disk cleanup. Export running on
@@ -760,7 +760,7 @@ What it says:
   Network volume grown 600 → 680 GB to hold it (volumes cannot shrink; $48 a month until deleted).
 - Deleted on the Mac with Jack's confirmation, 373 GB: `~/Models/v41-reap75` (on Hugging Face),
   `quant/e8p-prunedimp`, `sidecar/codes-prunedmass-96`, `sidecar/mac-4k-r256`, `sidecar/smoke`.
-- Plan revised ([revision 2](2026-11-09-routed-precision-plan.md)): re-base first (WR), main
+- Plan revised (revision 2 (a plan since removed from the repository, kept in its history)): re-base first (WR), main
   ladder 2-bit base + 1-bit residual, W4b redefined, sidecars and prune-twice closed, X3 demoted,
   X8 (domain-balanced selection) added, operating rules for pods and evals. Five predictions are
   registered in the findings note, section 6, before the runs that test them.
@@ -778,7 +778,7 @@ What it says:
   checked: complete). The export moves to a CPU pod.
 - Jack cut the 1-bit base altogether. Passes 2b and 3 cancelled; pass 2 finishes.
 - Where the selection gain sits, and the checks behind it: findings note, section 5.1.
-- Plan [revision 3](2026-11-09-routed-precision-plan.md): thesis "pruning is a frozen cache",
+- Plan revision 3 (a plan since removed from the repository, kept in its history): thesis "pruning is a frozen cache",
   target architecture, a critique of the approach, ten falsifiable conjectures, eleven ordered
   experiments, and a proposed working title conditional on C1. The first experiment (E1) needs no
   new fits and runs after pass 2.
@@ -797,7 +797,7 @@ What it says:
   stated anywhere found, but is too close to SwapMoE to carry a paper alone.
 - Jack: a running model is the bar ("we need the decoder and the rest"); oMLX may be run and the
   rule against running Rapid-MLX no longer applies.
-- [Build plan](2026-11-10-v41-wow-build-plan.md): answers to the three sizing questions with
+- [Build plan](build-plan.md): answers to the three sizing questions with
   sources and dates, three rival plans and why two lost, the chosen route (a pinned oMLX fork with
   a compact router that re-routes a miss at no time cost), six kill tests for days 0–1, all 40
   inventory items placed, Jack's seven ideas placed, prior art, decisions.
@@ -1001,7 +1001,7 @@ What it says:
   one download for any Mac, the OS page cache as the cache) and approved the plan. He also
   pointed at the upstream model card: generation tests now use its settings (temperature 1.0,
   top_p 1.0, large budgets) and say so when they depart.
-- Page cache (K5, `scripts/v41_build/k5_pagecache.py`, `d6cf35d`): MLX 0.32.4 aliases a file
+- Page cache (K5, `scripts/v41_build/pagecache_probe.py`, `d6cf35d`): MLX 0.32.4 aliases a file
   mapping, but a kernel reading 1 MiB of a 2 GiB aliased buffer brings every page into memory.
   Dead in the one-buffer form.
 - Drafter: on through `mtp_enabled` with no code change; +26–28% on scripts, +43% with thinking
@@ -1104,7 +1104,7 @@ What it says:
 
 ### 2026-11-12: memory pressure (D3)
 
-- `scripts/v41_build/d3_pressure.py`: requests back to back while a second process takes
+- `scripts/v41_build/memory_pressure.py`: requests back to back while a second process takes
   incompressible memory in 4 GB steps to 40 GB, holds it and lets it go. Server: the bundle
   through `run_v41.sh`, 183 residents, drafter on, 83 GiB.
 - At tau 0.3 (the shipped setting): 36.7 tok/s before, 29.5 and 32.8 during the steps, 33.5
@@ -1339,7 +1339,7 @@ unchanged at 75%: the pass changes wording and citations, not results.
 - Rubric item 7 moves from 0 to 5 of 10 on the plan's own mapping (a hot tier that passes C3): it
   passes at 74 and 92 GB and not at 35 or 53 GB. Total 80.
 - Eleven ideas for going past oMLX are ranked and tracked in
-  [2026-11-20-ideas-beyond-omlx.md](2026-11-20-ideas-beyond-omlx.md). Day one: low-rank stand-ins
+  2026-11-20-ideas-beyond-omlx.md (a note since removed from the repository, kept in its history). Day one: low-rank stand-ins
   are dead, domain profiles lose to plain admission, a 1.5-bit code likely loses on KL, replay is
   narrowed to very strong misses, a 256-token warm start closes half of the served-demand gap to
   hindsight, and error-feedback rounding works on synthetic data.
@@ -1421,7 +1421,7 @@ unchanged at 75%: the pass changes wording and citations, not results.
   (static 144 with the drafter off, 24 samples at 96 and 120 residents, two more prompts), and
   the residents-against-bits trade on the held-out texts.
 - Blocked: a measured row for another runtime at equal memory (no downloads to the Mac).
-- A prompt for an adversarial review by a separate agent is in `paper/review-prompt-yi.md`.
+- A prompt for an adversarial review by a separate agent was written (since removed from the repository).
 - Rubric unchanged at 90.
 
 ### 2026-11-21: second model, corrected run
