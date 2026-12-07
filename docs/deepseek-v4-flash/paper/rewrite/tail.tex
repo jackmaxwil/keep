@@ -1,0 +1,35 @@
+\section{Limitations}
+
+Postulate~\ref{post:additive} was tested through one consequence on the first model, where the
+logarithm of the error is linear in the unserved share of demand across six memory budgets and
+predicts a seventh measurement (Section~\ref{sec:posttest}). It was not tested for the coding
+term or on the second model, and admission thresholds fitted to a cost per missed expert did
+not improve the model (Appendix~\ref{app:admission}). The evidence is two models under forced
+context, of which the first was also served and asked to generate, on one machine, and the knee
+and the floor were examined on the first model only, the floor with one request. Every
+divergence comes from a simulator whose timing is more favorable than the running system's, and
+Appendix~\ref{app:serving} gives what the difference costs. The appendices state the conditions
+of each measurement.
+
+\section{Conclusion}
+
+We set out to run a large open mixture-of-experts model on a consumer machine that cannot
+hold it. DeepSeek-V4.1-Flash-1017 now runs on a 128\,GB machine with every expert reachable, at
+the decoding speed of a pruned model of the same size, and on the coding request we sampled it
+writes a working script as reliably as a pruned checkpoint that holds almost three times the
+expert memory. Getting there required an account of the choices involved, and that account is
+the contribution of this paper. Pruning, quantization and offloading answer one question, which
+is the set of bytes in memory when a token arrives, and describing a deployment by its reach,
+residency, precision and miss rule puts them in one space with one memory account. In that space
+the error of a deployment is a routing term plus a coding term, static pruning is a cache that
+never admits, reach costs no memory, and pruning, exact offloading and quantization are limiting
+settings of one policy. The postulate that error is additive over experts fits the first model's
+measurements in its log-linear form, and from it we prove that a code below its knee should be
+refined before more experts are held, and that past the knee memory should go to residents up to
+a threshold count and only then to precision for the experts used most. The measurements agree with that order where they test it, and the comparison
+with static sets and the crossover between residents and bits both recur on GLM-5.3-Flash under
+forced context. The same measurements show a floor below which re-routing fails in generation
+and a selective wait does not. Three problems remain open, which are a test of the additivity
+postulate for the coding term and on further models, a predictor of the experts a session will need before it
+begins, and a test of the whole order in generation and serving on other current models, whose
+pools range from 256 to 896 experts per layer.
